@@ -27,7 +27,8 @@ func networkUp() error {
 		return fmt.Errorf("no network interfaces in /sys/class/net")
 	}
 	errs := make(map[string]error)
-	tick := make(chan struct{})
+	var errsMu sync.Mutex
+	tick := make(chan struct{}, len(interfaces))
 	for _, iface := range interfaces {
 		go func(iface string) {
 			defer func() { tick <- struct{}{} }()
@@ -36,7 +37,9 @@ func networkUp() error {
 				cancel()
 				return
 			}
+			errsMu.Lock()
 			errs[iface] = err
+			errsMu.Unlock()
 		}(iface.Name())
 	}
 	for {
@@ -44,12 +47,19 @@ func networkUp() error {
 		case <-ctx.Done():
 			return nil
 		case <-tick:
-			if len(errs) == len(interfaces) {
-				message := new(strings.Builder)
+			errsMu.Lock()
+			allFailed := len(errs) == len(interfaces)
+			var message string
+			if allFailed {
+				b := new(strings.Builder)
 				for _, iface := range interfaces {
-					_, _ = fmt.Fprintf(message, "%s: %s\n", iface.Name(), errs[iface.Name()])
+					_, _ = fmt.Fprintf(b, "%s: %s\n", iface.Name(), errs[iface.Name()])
 				}
-				return fmt.Errorf("all interfaces failed:\n%s", strings.TrimSpace(message.String()))
+				message = strings.TrimSpace(b.String())
+			}
+			errsMu.Unlock()
+			if allFailed {
+				return fmt.Errorf("all interfaces failed:\n%s", message)
 			}
 		}
 	}
@@ -165,6 +175,7 @@ func dhcpc(ctx context.Context, iface string) (settings network, err error) {
 	if err != nil {
 		return settings, err
 	}
+	defer client.Close()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	offer, err := client.DiscoverOffer(ctx)
